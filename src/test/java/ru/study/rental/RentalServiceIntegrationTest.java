@@ -12,7 +12,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 // Запускать с RUN_DB_TESTS=true и отдельной чистой/неизменённой демонстрационной БД.
-@SpringBootTest(properties = "rental.demo.enabled=false")
+@SpringBootTest(properties = {"rental.demo.enabled=false", "rental.rating.startup=false"})
 @EnabledIfEnvironmentVariable(named = "RUN_DB_TESTS", matches = "true")
 class RentalServiceIntegrationTest {
     @Autowired

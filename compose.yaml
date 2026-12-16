@@ -1,4 +1,4 @@
-name: car-rental
+name: car-rental-redis
 services:
   db:
     image: postgres:16
@@ -15,15 +15,29 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+  redis:
+    image: redis:8.12
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
   app:
-    profiles: [demo]
+    profiles: [app]
     build: .
     environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/car_rental
-      SPRING_DATASOURCE_USERNAME: student
-      SPRING_DATASOURCE_PASSWORD: student
+      DB_URL: jdbc:postgresql://db:5432/car_rental
+      DB_USER: student
+      DB_PASSWORD: student
+      REDIS_HOST: redis
+    ports:
+      - "127.0.0.1:8080:8080"
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 volumes:
   rental-data:

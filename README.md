@@ -1,245 +1,122 @@
-# Прокат автомобилей — ДЗ 1
+# Прокат автомобилей — ДЗ 2. Redis
 
 **Выполнила:** Зырянова Татьяна Евгеньевна  
-**Тема № 11:** Прокат автомобилей  
-**Дисциплина:** базы данных (Spring Boot + Hibernate + PostgreSQL)
+**Тема № 11:** Прокат автомобилей
 
-Учебное консольное приложение для учёта филиалов, автомобилей, технических паспортов, клиентов и договоров проката. При запуске приложение создаёт демонстрационные данные (если база пуста), выполняет запросы и выводит результаты в консоль. Демонстрация реализована в классе `DemoRunner`.
+Проект расширяет ДЗ 1: PostgreSQL хранит основные данные, Redis используется для кэширования справочника филиалов, ограничения частоты создания договоров и рейтинга автомобилей по суммарной стоимости договоров.
 
-## Стек
-
-Java 17, Spring Boot 3.5.7, Spring Data JPA, Hibernate, PostgreSQL 16, Flyway, Maven, Docker Compose, JUnit 5.
+**Стек:** Java 17, Spring Boot 3.5.7, Spring Data JPA, Hibernate, PostgreSQL 16, Redis 8.12, Flyway, Docker Compose.
 
 ## Запуск
 
-### Вариант 1. Docker 
+```bash
+docker compose up -d --wait
+docker compose --profile app up -d --build app
+docker compose exec redis redis-cli PING
+```
 
-Нужен запущенный Docker Desktop (или Docker Engine с Compose). JDK и Maven отдельно устанавливать не требуется. Из корня проекта:
+Ожидаемый ответ Redis — `PONG`. REST API доступен на `http://localhost:8080/api`. При первом запуске пустая БД заполняется тестовыми данными.
 
 ```bash
-docker compose up -d --wait db
-docker compose --profile demo run --rm --build app
+B=http://localhost:8080/api
+curl -s "$B/summary"; echo
 ```
 
-При первом запуске Docker загрузит образы и Maven-зависимости. Приложение выполнит демонстрацию и завершится, PostgreSQL останется запущенным. Последующие запуски не дублируют данные.
+## 1. Кэширование справочника филиалов
 
-### Вариант 2. Maven / IntelliJ IDEA
-
-Нужны JDK 17 или новее, Maven и Docker Compose. Из корня проекта:
+`@Cacheable` кэширует JSON DTO `BranchDirectory` на 60 секунд. `@CacheEvict` удаляет кэш при изменении адреса филиала.
 
 ```bash
-docker compose up -d --wait db
-mvn clean package
-java -jar target/car-rental-1.0.0.jar
+docker compose exec redis redis-cli DEL 'cache:branches::all'
+curl -s "$B/branches"; echo
+curl -s "$B/branches"; echo
+docker compose exec redis redis-cli GET 'cache:branches::all'
+docker compose exec redis redis-cli TTL 'cache:branches::all'
+docker compose logs --tail=80 app
 ```
 
-В IntelliJ IDEA: открыть папку проекта или `pom.xml` как Maven-проект, выбрать JDK 17+, дождаться загрузки зависимостей, запустить PostgreSQL первой командой и выполнить `RentalApplication.main()`.
-
-Параметры локальной БД: `localhost:55433`, база `car_rental`, пользователь `student`, пароль `student`. Настройки приложения находятся в `application.properties`; для контейнера адрес базы переопределяется в Compose. Пароль предназначен только для локального учебного окружения.
-
-Остановка БД с сохранением данных:
+Первый GET выполняет SELECT в PostgreSQL, второй в пределах TTL возвращает данные из Redis без SELECT. TTL — положительное число не больше 60.
 
 ```bash
-docker compose stop
+curl -s -X PUT "$B/branches/1" -H 'Content-Type: application/json' \
+  -d '{"address":"Екатеринбург, ул. Ленина, 12"}'; echo
+docker compose exec redis redis-cli TTL 'cache:branches::all'
+curl -s "$B/branches"; echo
+docker compose logs --tail=80 app
 ```
 
-Полный сброс **удаляет все данные базы**:
+После PUT ожидается TTL `-2`. Следующий GET снова выполняет SELECT и возвращает обновлённый адрес.
+
+## 2. Лимит создания договоров
+
+Не более трёх запросов в течение 60 секунд на клиента. Через `StringRedisTemplate` атомарно выполняются `SET NX EX` и `INCR`. При превышении лимита возвращается HTTP 429 до записи договора в PostgreSQL.
 
 ```bash
-docker compose down -v
-docker compose up -d --wait db
+docker compose exec redis redis-cli DEL rate:contracts:client:1
+curl -s "$B/summary"; echo
+for i in 1 2 3 4; do
+  curl -s -w '\nHTTP %{http_code}\n' -X POST "$B/contracts" \
+    -H 'Content-Type: application/json' \
+    -d "{\"clientId\":1,\"carId\":1,\"startDate\":\"2027-01-0${i}\",\"endDate\":\"2027-01-0$((i+1))\",\"totalCost\":1000}"
+done
+docker compose exec redis redis-cli GET rate:contracts:client:1
+docker compose exec redis redis-cli TTL rate:contracts:client:1
+curl -s "$B/summary"; echo
 ```
 
-## Модель данных
+Ожидаемые HTTP-коды: 201, 201, 201, 429. Значение счётчика — 4, TTL — не больше 60 секунд. В PostgreSQL добавляются только три договора.
 
-```mermaid
-erDiagram
-    BRANCHES ||--o{ CARS : contains
-    TECHNICAL_PASSPORTS ||--o| CARS : identifies
-    CLIENTS ||--o{ RENTAL_CONTRACTS : signs
-    CARS ||--o{ RENTAL_CONTRACTS : rented_under
-    BRANCHES {
-        bigint id PK
-        varchar name UK
-        varchar address
-    }
-    CARS {
-        bigint id PK
-        varchar brand
-        varchar model
-        varchar registration_number UK
-        bigint branch_id FK
-        bigint passport_id FK, UK
-    }
-    TECHNICAL_PASSPORTS {
-        bigint id PK
-        varchar passport_number UK
-        varchar vin UK
-        int manufacture_year
-        varchar color
-    }
-    CLIENTS {
-        bigint id PK
-        varchar full_name
-        varchar phone UK
-    }
-    RENTAL_CONTRACTS {
-        bigint id PK
-        bigint client_id FK
-        bigint car_id FK
-        date start_date
-        date end_date
-        numeric total_cost
-        varchar status
-        bigint version
-    }
+## 3. Рейтинг автомобилей (Sorted Set)
+
+Баллы — суммарная стоимость договоров каждого автомобиля. При изменении договоров и запуске приложения рейтинг строится из PostgreSQL с помощью `ZADD`. Redis хранит ID и баллы, названия автомобилей берутся из PostgreSQL.
+
+```bash
+curl -s "$B/rating/cars/top?limit=3"; echo
+curl -s "$B/rating/cars/1/rank"; echo
+docker compose exec redis redis-cli ZREVRANGE rating:cars:contract-cost 0 -1 WITHSCORES
+docker compose exec redis redis-cli ZREVRANK rating:cars:contract-cost 1
 ```
 
-- **1:N.** `Branch.cars` — обратная сторона (`mappedBy = "branch"`), `Car.branch` — владеющая (`@JoinColumn(name = "branch_id")`).
-- **N:M.** `Client` и `Car` связаны через `RentalContract`: две связи `@ManyToOne`, собственные атрибуты договора — даты, стоимость, статус. Один и тот же клиент может арендовать одну машину повторно в другие даты; уникальность пары клиент–автомобиль не устанавливается.
-- **1:1.** `Car.passport` — владеющая сторона с обязательным уникальным внешним ключом `passport_id`. Паспорт создаётся вместе с автомобилем через каскад. Модель не допускает автомобиль без паспорта или общий паспорт у двух автомобилей; прямой SQL технически может создать неиспользуемый паспорт, приложение этого не делает.
+На чистой БД: Toyota Camry — 21000, Kia Rio — 6000, Hyundai Solaris — 0. После выполнения раздела 2 сумма Toyota Camry увеличивается до 24000. Место в REST отсчитывается с 1, в Redis — с 0.
 
+Проверка обновления рейтинга:
 
-## Демонстрационные данные
+```bash
+curl -s -X PUT "$B/contracts/1/cost" -H 'Content-Type: application/json' \
+  -d '{"totalCost":9500}'; echo
+curl -s "$B/rating/cars/1/rank"; echo
+```
 
-| Филиал | Автомобили |
+Проверка восстановления:
+
+```bash
+docker compose exec redis redis-cli DEL rating:cars:contract-cost
+curl -s "$B/rating/cars/top?limit=3"; echo
+docker compose restart app
+```
+
+После запуска приложения:
+
+```bash
+curl -s "$B/rating/cars/top?limit=3"; echo
+```
+
+После удаления ключа рейтинг пуст, после перезапуска восстанавливается из PostgreSQL с прежними баллами.
+
+## Таблица самопроверки
+
+| Пункт задания | Класс / метод |
 |---|---|
-| Центральный | Toyota Camry (А111АА196), Kia Rio (В222ВВ196) |
-| Уралмаш | Hyundai Solaris (С333СС196) |
+| 1. Подключение Redis | `compose.yaml`, `application.properties`, `pom.xml` |
+| 2. Кэш с TTL и DTO | `CacheConfig.cacheManager()`, `BranchCatalogService.getDirectory()` |
+| 2. Инвалидация | `BranchCatalogService.updateAddress()` |
+| 3. Лимит и HTTP 429 | `ContractRateLimiter.tryAcquire()`, `RentalController.create()`, `ApiErrors.limit()` |
+| 4. Обновление и восстановление рейтинга | `CarRatingService.rebuild()`, `CarRatingService.onContractsChanged()`, `RatingStartup.run()` |
+| 4. Топ-N и место | `CarRatingService.top()`, `CarRatingService.position()` |
+| 5. REST-демонстрация | `RentalController`, команды проверки в README |
 
-| Договор | Клиент | Автомобиль | Период | Стоимость, ₽ | Статус |
-|---|---|---|---|---:|---|
-| 1 | Анна Иванова | Toyota Camry | 01–04.11.2026 | 9 000 | COMPLETED |
-| 2 | Анна Иванова | Kia Rio | 20–22.12.2026 | 6 000 | BOOKED |
-| 3 | Иван Петров | Toyota Camry | 08–12.11.2026 | 12 000 | COMPLETED |
-
-У Анны два разных автомобиля, Toyota Camry встречается в договорах двух клиентов. Hyundai показывает, что автомобиль может ещё не иметь договоров. У всех трёх автомобилей разные паспорта.
-
-## Проверка обязательного задания
-
-| Пункт | Класс / метод | Что проверить при запуске |
-|---|---|---|
-| Пять сущностей | `model/Branch`, `Car`, `TechnicalPassport`, `Client`, `RentalContract` | 2 филиала, 3 машины, 3 паспорта, 2 клиента, 3 договора |
-| Двусторонняя 1:N | `Branch.cars`, `Car.branch`, `Branch.addCar` | Два автомобиля у центрального филиала, один у Уралмаша |
-| N:M через сущность | `RentalContract.client`, `.car`, `.startDate`, `.endDate`, `.totalCost` | Анна арендует Toyota и Kia; Toyota арендуют Анна и Иван |
-| 1:1 | `Car.passport`; `V1__car_rental.sql` | Для каждого авто выводится ПТС и VIN, внешний ключ уникальный |
-| JpaRepository | Пять интерфейсов в `repository/` | Все пять используются в `RentalService.getSummary`; четыре также при сохранении; паспорта сохраняются каскадно |
-| Derived query | `RentalContractRepository.findByStatusOrderByIdAsc` | Завершённые договоры: `[1, 3]` |
-| Native SQL | `RentalContractRepository.sumCompletedCostByCar` | Выручка Toyota: 21 000 ₽ |
-| JPQL | `BranchRepository.findWithCarsAndPassports`, `RentalContractRepository.findAllWithClientAndCar` | Вывод филиалов, автомобилей, паспортов и договоров |
-| Транзакции | `RentalService.addDemoData`, `getBranches`, `getContracts`, `changeTotalCost` и другие | Запись и чтение выполняются в сервисе |
-| Criteria API | `RentalService.findContractIds` | Условия по имени клиента и статусу добавляются только при наличии значения |
-| Демонстрация | `DemoRunner.run` | Все результаты в консоли |
-
-### Ожидаемые результаты на новой базе
-
-```text
-Филиалы: 2; автомобили: 3; паспорта: 3; клиенты: 2; договоры: 3
-...
-Derived query, завершённые договоры: [1, 3]
-Native SQL, выручка Toyota Camry: 21000.00 руб.
-
---- Criteria API: четыре комбинации фильтров ---
-Все договоры: [1, 2, 3]
-Договоры Анны: [1, 2]
-Забронированные: [2]
-Завершённые договоры Анны: [1]
-```
-
-После изменения данных идентификаторы, суммы и результаты могут отличаться.
-
-## Задание со звёздочкой
-
-| Пункт | Реализация |
-|---|---|
-| Явный LAZY | Все связи объявлены с `fetch = FetchType.LAZY` |
-| Загрузка необходимых связей | JPQL `join fetch` в `BranchRepository` и `RentalContractRepository`; `@EntityGraph` в `RentalContractRepository.findById` |
-| Точечные каскады | `Car.passport`: `PERSIST`, `MERGE`; без `CascadeType.ALL` |
-| Композиция / orphanRemoval | `Car.passport`: `orphanRemoval = true`; `Car.replacePassport` заменяет зависимый паспорт |
-| Синхронизация сторон | `Branch.addCar`, `Client.addContract`, `Car.addContract` |
-| SEQUENCE | Пять отдельных `@SequenceGenerator` и пять последовательностей в Flyway |
-| Оптимистическая блокировка | `RentalContract.version` с `@Version`, метод `RentalService.changeTotalCost` |
-| equals/hashCode | `BaseEntity`: тип сущности (с учётом Hibernate proxy) + ненулевой id; хеш стабилен после выдачи id |
-| DTO | `BranchDto`, `ContractDto`, `DatabaseSummary`; сервис не отдаёт сущности в `DemoRunner` |
-| Open-in-view | `spring.jpa.open-in-view=false` |
-| Транзакции чтения | `@Transactional(readOnly = true)` на методах чтения |
-| Flyway | `V1__car_rental.sql`; Hibernate проверяет схему через `ddl-auto=validate` |
-| Таблица самопроверки | Этот README |
-
-Дополнительно можно показать увеличение версии договора (команда изменит стоимость первого договора на 100 ₽):
+## Остановка
 
 ```bash
-docker compose --profile demo run --rm --build app --demo-update
-```
-
-Или при локальном запуске:
-
-```bash
-java -jar target/car-rental-1.0.0.jar --demo-update
-```
-
-Ожидаемо при первом изменении стоимость меняется с `9000.00` на `9100.00`, версия — с `0` на `1`. При последующем запуске без флага выводится сохранённая новая стоимость. Для проверки исходных ожидаемых результатов можно сбросить учебную БД. Изменение версии иллюстрирует механизм оптимистической блокировки Hibernate; это не нагрузочный тест параллельных транзакций.
-
-## Тесты
-
-Модульные тесты `DomainModelTest` проверяют связь филиала и автомобиля, создание договора с обеих сторон, валидацию и равенство несохранённых объектов. Запуск без БД:
-
-```bash
-mvn test
-```
-
-Интеграционные тесты `RentalServiceIntegrationTest` проверяют Flyway / Hibernate, демоданные, все типы запросов и увеличение версии. Они отключены по умолчанию, чтобы сборка могла работать без базы. Для запуска на новой или неизменённой учебной БД:
-
-```bash
-docker compose up -d --wait db
-RUN_DB_TESTS=true mvn test
-```
-
-Для Windows PowerShell:
-
-```powershell
-$env:RUN_DB_TESTS = "true"
-mvn test
-Remove-Item Env:RUN_DB_TESTS
-```
-
-## Структура проекта
-
-```text
-car-rental/
-├── compose.yaml
-├── Dockerfile
-├── pom.xml
-├── README.md
-└── src/
-    ├── main/
-    │   ├── java/ru/study/rental/
-    │   │   ├── RentalApplication.java
-    │   │   ├── DemoRunner.java
-    │   │   ├── model/
-    │   │   ├── repository/
-    │   │   ├── service/
-    │   │   └── dto/
-    │   └── resources/
-    │       ├── application.properties
-    │       └── db/migration/V1__car_rental.sql
-    └── test/java/ru/study/rental/
-```
-
-## Проверка таблиц PostgreSQL
-
-```bash
-docker compose exec db psql -U student -d car_rental
-```
-
-В консоли psql:
-
-```sql
-\dt
-select * from branches;
-select * from cars;
-select * from technical_passports;
-select * from clients;
-select * from rental_contracts;
-\q
+docker compose down
 ```

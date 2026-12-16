@@ -6,6 +6,10 @@ import jakarta.persistence.criteria.CriteriaQuery;
 import jakarta.persistence.criteria.Predicate;
 import jakarta.persistence.criteria.Root;
 import org.springframework.stereotype.Service;
+import org.springframework.context.ApplicationEventPublisher;
+import ru.study.rental.dto.ContractRequest;
+import ru.study.rental.redis.ContractsChanged;
+import ru.study.rental.web.NotFoundException;
 import org.springframework.transaction.annotation.Transactional;
 import ru.study.rental.dto.BranchDto;
 import ru.study.rental.dto.ContractDto;
@@ -26,16 +30,18 @@ public class RentalService {
     private final ClientRepository clients;
     private final RentalContractRepository contracts;
     private final EntityManager entityManager;
+    private final ApplicationEventPublisher events;
 
     public RentalService(BranchRepository branches, CarRepository cars,
                          TechnicalPassportRepository passports, ClientRepository clients,
-                         RentalContractRepository contracts, EntityManager entityManager) {
+                         RentalContractRepository contracts, EntityManager entityManager, ApplicationEventPublisher events) {
         this.branches = branches;
         this.cars = cars;
         this.passports = passports;
         this.clients = clients;
         this.contracts = contracts;
         this.entityManager = entityManager;
+        this.events = events;
     }
 
     @Transactional
@@ -123,9 +129,22 @@ public class RentalService {
     @Transactional
     public ContractDto changeTotalCost(Long contractId, BigDecimal cost) {
         RentalContract contract = contracts.findById(contractId)
-                .orElseThrow(() -> new IllegalArgumentException("Договор не найден: " + contractId));
+                .orElseThrow(() -> new NotFoundException("Договор не найден: " + contractId));
         contract.changeTotalCost(cost);
         entityManager.flush();
+        events.publishEvent(new ContractsChanged());
+        return toDto(contract);
+    }
+
+    @Transactional
+    public ContractDto createContract(ContractRequest request) {
+        Client client = clients.findById(request.clientId())
+                .orElseThrow(() -> new NotFoundException("Клиент не найден: " + request.clientId()));
+        Car car = cars.findById(request.carId())
+                .orElseThrow(() -> new NotFoundException("Автомобиль не найден: " + request.carId()));
+        RentalContract contract = contracts.saveAndFlush(client.addContract(car, request.startDate(),
+                request.endDate(), request.totalCost(), ContractStatus.BOOKED));
+        events.publishEvent(new ContractsChanged());
         return toDto(contract);
     }
 

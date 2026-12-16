@@ -11,6 +11,7 @@ import java.math.BigDecimal;
 import java.util.Arrays;
 
 @Component
+@org.springframework.core.annotation.Order(0)
 @ConditionalOnProperty(name = "rental.demo.enabled", havingValue = "true", matchIfMissing = true)
 public class DemoRunner implements CommandLineRunner {
     private final RentalService service;
